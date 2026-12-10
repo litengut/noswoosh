@@ -747,17 +747,28 @@ private final class SpaceCrossfade {
 }
 
 private final class AppSwitcher {
+    private struct ReturnRoute {
+        let from: pid_t
+        let space: UInt64
+        let previous: NSRunningApplication
+    }
+
     private let workspace = NSWorkspace.shared
     private var observer: NSObjectProtocol?
     private var tap: CFMachPort?
     private var optionAlias = false
     private var wantsApp = false
+    private var singleForwardTab = false
+    private var shortcutSource: NSRunningApplication?
+    private var returnRoute: ReturnRoute?
     private var expires = 0.0
     private var pendingSpace: UInt64?
 
     func start() -> Bool {
         let mask: CGEventMask = (1 << CGEventType.keyDown.rawValue) |
-            (1 << CGEventType.keyUp.rawValue) | (1 << CGEventType.flagsChanged.rawValue)
+            (1 << CGEventType.keyUp.rawValue) | (1 << CGEventType.flagsChanged.rawValue) |
+            (1 << CGEventType.leftMouseDown.rawValue) | (1 << CGEventType.rightMouseDown.rawValue) |
+            (1 << CGEventType.otherMouseDown.rawValue)
         guard let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap,
                      options: .defaultTap, eventsOfInterest: mask, callback: { proxy, type, event, context in
                          guard let context else { return Unmanaged.passUnretained(event) }
@@ -781,6 +792,8 @@ private final class AppSwitcher {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             optionAlias = false
             wantsApp = false
+            singleForwardTab = false
+            shortcutSource = nil
             expires = 0
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
             return Unmanaged.passUnretained(event)
@@ -797,11 +810,17 @@ private final class AppSwitcher {
             commandDown.tapPostEvent(proxy)
         }
         if tab && (optionAlias || flags.contains(.maskCommand)) {
+            singleForwardTab = !wantsApp && !flags.contains(.maskShift)
+            if !wantsApp { shortcutSource = workspace.frontmostApplication }
             wantsApp = true
             expires = 0
         } else if type == .keyDown && key == kVK_Escape {
             wantsApp = false
+            singleForwardTab = false
+            shortcutSource = nil
             expires = 0
+        } else if type == .keyDown || type == .leftMouseDown || type == .rightMouseDown || type == .otherMouseDown {
+            singleForwardTab = false
         }
 
         if optionAlias {
@@ -814,39 +833,84 @@ private final class AppSwitcher {
         }
         if wantsApp && type == .flagsChanged && !optionAlias && !event.flags.contains(.maskCommand) {
             wantsApp = false
-            expires = ProcessInfo.processInfo.systemUptime + 0.75
+            if !singleForwardTab || !returnToPreviousApp(proxy) {
+                expires = ProcessInfo.processInfo.systemUptime + 0.75
+            }
         }
         return Unmanaged.passUnretained(event)
+    }
+
+    private func returnToPreviousApp(_ proxy: CGEventTapProxy) -> Bool {
+        // On a single forward Tab, the native picker selects the previously
+        // active app. When leaving a full-screen Space, the Dock can start
+        // its slide as that app orders its window in, before didActivate arrives.
+        // Only take over once we have observed the app pair and know its Space.
+        guard pendingSpace == nil, let route = returnRoute,
+              shortcutSource?.processIdentifier == route.from,
+              workspace.frontmostApplication?.processIdentifier == route.from,
+              SLSGetActiveSpace(cid) == route.space, !route.previous.isTerminated,
+              let (display, target) = AppWindowQuery.destination(for: route.previous.processIdentifier),
+              let jump = AppSpaceJump.prepare(to: target, on: display),
+              let cancelDown = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_Escape), keyDown: true),
+              let cancelUp = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_Escape), keyDown: false)
+        else { return false }
+        cancelDown.flags = .maskCommand
+        cancelUp.flags = .maskCommand
+        cancelDown.tapPostEvent(proxy)
+        cancelUp.tapPostEvent(proxy)
+        returnRoute = nil
+        pendingSpace = target
+        let source = shortcutSource
+        DispatchQueue.main.async {
+            self.transition(to: target, on: display, app: route.previous, from: source, jump: jump, returning: true)
+        }
+        return true
     }
 
     private func activated(_ app: NSRunningApplication) {
         // Only a switcher selection should follow an app. In particular, ignore
         // the applications activated by a swipe, the Dock or our own jump.
-        guard !wantsApp, ProcessInfo.processInfo.systemUptime <= expires,
-              pendingSpace == nil, app.activationPolicy == .regular else { return }
+        guard pendingSpace == nil, app.activationPolicy == .regular else { return }
+        if app.processIdentifier != returnRoute?.from { returnRoute = nil }
+        guard !wantsApp, ProcessInfo.processInfo.systemUptime <= expires else { return }
         expires = 0
         guard let (display, target) = AppWindowQuery.destination(for: app.processIdentifier),
               let jump = AppSpaceJump.prepare(to: target, on: display) else { return }
         pendingSpace = target
+        transition(to: target, on: display, app: app, from: shortcutSource, jump: jump, returning: false)
+    }
+
+    private func transition(to target: UInt64, on display: AppDisplaySpaces, app: NSRunningApplication,
+                            from source: NSRunningApplication?, jump: () -> Void, returning: Bool) {
         let fade = SpaceCrossfade()
         jump()
-        finishJump(to: target, on: display.display, app: app, fade: fade,
+        finishJump(to: target, on: display.display, app: app, from: source, fade: fade, returning: returning,
                    deadline: ProcessInfo.processInfo.systemUptime + 0.3)
     }
 
     private func finishJump(to target: UInt64, on display: String, app: NSRunningApplication,
-                            fade: SpaceCrossfade?, deadline: TimeInterval) {
+                            from source: NSRunningApplication?, fade: SpaceCrossfade?, returning: Bool,
+                            deadline: TimeInterval) {
         if AppDisplaySpaces.read().contains(where: { $0.display == display && $0.current == target }) {
-            pendingSpace = nil
             if !app.isTerminated && !app.isActive { app.activate() }
+            if let source, source.activationPolicy == .regular, source.processIdentifier != app.processIdentifier {
+                returnRoute = ReturnRoute(from: app.processIdentifier, space: target, previous: source)
+            }
+            pendingSpace = nil
             let crossfaded = fade?.dissolve() == true
-            log(crossfaded ? "crossfaded to the app's Space" : "switched to the app's Space (crossfade unavailable)")
+            if returning && crossfaded {
+                log("crossfaded back to the previous app's Space")
+            } else {
+                log(crossfaded ? "crossfaded to the app's Space" : "switched to the app's Space (crossfade unavailable)")
+            }
         } else if ProcessInfo.processInfo.systemUptime < deadline {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.01) {
-                self.finishJump(to: target, on: display, app: app, fade: fade, deadline: deadline)
+                self.finishJump(to: target, on: display, app: app, from: source, fade: fade,
+                                returning: returning, deadline: deadline)
             }
         } else {
             pendingSpace = nil
+            if returning && !app.isTerminated { app.activate() }
             log("the app's Space did not become active")
         }
     }
