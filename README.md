@@ -49,6 +49,24 @@ build, which keeps the grant across rebuilds.
 
 ## Usage
 
+### Crossfade when switching apps on macOS 27
+
+Build the fork under a separate bundle identifier to use it alongside an existing noswoosh installation.
+
+```sh
+./scripts/make-app-bundle.sh --bundle-id io.github.litengut.noswoosh
+```
+
+In **System Settings → Desktop & Dock → Mission Control**, turn off **When switching to an application, switch to a Space with open windows for the application**. Leave **Reduce Motion** at your preferred setting. Then run the fork's app-switcher companion:
+
+```sh
+./build/noswoosh.app/Contents/MacOS/noswoosh follow-apps
+```
+
+The companion needs Accessibility access. **⌘Tab** uses the native app picker, and **Option–Tab** opens the same picker. When you select an app whose open windows are on another Space, noswoosh moves there with a short crossfade. If the app already has a window on a visible Space, the picker stays there. The companion can run alongside the original noswoosh daemon for swipes and Control–Arrow. Stop it with Control–C and turn the macOS Mission Control setting back on to restore automatic Space switching.
+
+### Instant Space shortcuts
+
 Two ways to switch, both instant:
 
 - **3-finger horizontal swipe** — your normal Spaces gesture, minus the animation.

@@ -1,6 +1,7 @@
 import Cocoa
 import Carbon.HIToolbox
 import ApplicationServices
+import ObjectiveC.runtime
 
 // noswoosh — instant macOS space switching (verified on macOS 26 and 27, Apple Silicon).
 //
@@ -11,6 +12,7 @@ import ApplicationServices
 //   noswoosh left       switch one space left and exit
 //   noswoosh right      switch one space right and exit
 //   noswoosh list       print current space / count
+//   noswoosh follow-apps  add crossfades to the native app switcher (macOS 27)
 //   noswoosh version    print version
 //
 // How it works: switching is a synthetic Dock-swipe gesture (technique from
@@ -579,6 +581,275 @@ func isRightSwipe(_ direction: Double) -> Bool {
     direction > 0
 }
 
+// MARK: - App switcher
+
+private struct AppDisplaySpaces {
+    let display: String
+    let current: UInt64
+    let spaces: [UInt64]
+
+    static func read() -> [Self] {
+        let displays = SLSCopyManagedDisplaySpaces(cid).takeRetainedValue() as? [[String: Any]] ?? []
+        return displays.compactMap { display in
+            guard let identifier = display["Display Identifier"] as? String,
+                  let current = display["Current Space"] as? [String: Any],
+                  let currentID = current["id64"] as? UInt64,
+                  let spaces = display["Spaces"] as? [[String: Any]] else { return nil }
+            return Self(display: identifier, current: currentID, spaces: spaces.compactMap { $0["id64"] as? UInt64 })
+        }
+    }
+}
+
+private let skyLight = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY)
+
+private func skyLightFunction<T>(_ name: String, as type: T.Type) -> T? {
+    guard let skyLight, let symbol = dlsym(skyLight, name) else { return nil }
+    return unsafeBitCast(symbol, to: type)
+}
+
+private struct AppWindowQuery {
+    private typealias Query = @convention(c) (CGSConnectionID, CFArray, Int32) -> Unmanaged<CFTypeRef>?
+    private typealias CopyIterator = @convention(c) (CFTypeRef) -> Unmanaged<CFTypeRef>?
+    private typealias Next = @convention(c) (CFTypeRef) -> Bool
+    private typealias ID = @convention(c) (CFTypeRef) -> UInt32
+    private typealias Attributes = @convention(c) (CFTypeRef) -> UInt64
+
+    static func orderedWindows(for pid: pid_t) -> [CGWindowID] {
+        let windows = CGWindowListCopyWindowInfo(.excludeDesktopElements, kCGNullWindowID) as? [[String: Any]] ?? []
+        let candidates = windows.compactMap { window -> CGWindowID? in
+            guard window[kCGWindowOwnerPID as String] as? pid_t == pid,
+                  let layer = window[kCGWindowLayer as String] as? Int, (0...8).contains(layer)
+            else { return nil }
+            return window[kCGWindowNumber as String] as? CGWindowID
+        }
+        // Off-Space windows can still be ordered in. kCGWindowIsOnscreen cannot
+        // distinguish them from minimized windows, but the window attribute can.
+        guard !candidates.isEmpty,
+              let query = skyLightFunction("SLSWindowQueryWindows", as: Query.self),
+              let copyIterator = skyLightFunction("SLSWindowQueryResultCopyWindows", as: CopyIterator.self),
+              let next = skyLightFunction("SLSWindowIteratorAdvance", as: Next.self),
+              let id = skyLightFunction("SLSWindowIteratorGetWindowID", as: ID.self),
+              let attributes = skyLightFunction("SLSWindowIteratorGetAttributes", as: Attributes.self),
+              let result = query(cid, candidates as CFArray, Int32(candidates.count))?.takeRetainedValue(),
+              let iterator = copyIterator(result)?.takeRetainedValue() else { return [] }
+        var orderedIn = Set<CGWindowID>()
+        while next(iterator) {
+            if attributes(iterator) & 0x2 != 0 { orderedIn.insert(id(iterator)) }
+        }
+        return candidates.filter { orderedIn.contains($0) }
+    }
+
+    static func destination(for pid: pid_t) -> (display: AppDisplaySpaces, space: UInt64)? {
+        let displays = AppDisplaySpaces.read()
+        let visible = Set(displays.map(\.current))
+        var destination: (AppDisplaySpaces, UInt64)?
+        for window in orderedWindows(for: pid) {
+            let membership = SLSCopySpacesForWindows(cid, 0x7, [window] as CFArray)
+                .takeRetainedValue() as? [UInt64] ?? []
+            if !visible.isDisjoint(with: membership) { return nil }
+            if destination == nil,
+               let space = membership.first(where: { id in displays.contains { $0.spaces.contains(id) } }),
+               let display = displays.first(where: { $0.spaces.contains(space) }) {
+                destination = (display, space)
+            }
+        }
+        return destination
+    }
+}
+
+private struct AppSpaceJump {
+    private typealias InitSpaces = @convention(c) (AnyObject, Selector, NSArray) -> Unmanaged<AnyObject>?
+    private typealias InitDestination = @convention(c) (AnyObject, Selector, NSString, UInt64) -> Unmanaged<AnyObject>?
+    private typealias Perform = @convention(c) (AnyObject, Selector) -> Void
+
+    // The WindowManagement bridge method and operation ordering are from Flick,
+    // which credits InstantSpaceSwitcher. See THIRD_PARTY_NOTICES.md.
+    static func prepare(to space: UInt64, on display: AppDisplaySpaces) -> (() -> Void)? {
+        let spacesSelector = NSSelectorFromString("initWithSpaces:")
+        let destinationSelector = NSSelectorFromString("initWithDisplayIdentifier:spaceID:")
+        let performSelector = NSSelectorFromString("performWithWMBridgeDelegate")
+        let allocate = NSSelectorFromString("alloc")
+
+        func method(on type: AnyClass, _ selector: Selector, signature: String) -> IMP? {
+            guard let method = class_getInstanceMethod(type, selector),
+                  let encoding = method_getTypeEncoding(method),
+                  String(cString: encoding).filter({ !$0.isNumber }) == signature else { return nil }
+            return method_getImplementation(method)
+        }
+
+        func visibilityOperation(_ name: String, _ spaces: [UInt64]) -> AnyObject? {
+            guard let type = NSClassFromString(name),
+                  let initializer = method(on: type, spacesSelector, signature: "@@:@"),
+                  let object = (type as AnyObject).perform(allocate)?.takeUnretainedValue() else { return nil }
+            return unsafeBitCast(initializer, to: InitSpaces.self)(object, spacesSelector, spaces as NSArray)?.takeRetainedValue()
+        }
+
+        guard let show = visibilityOperation("SLSBridgedShowSpacesOperation", [space]),
+              let hide = visibilityOperation("SLSBridgedHideSpacesOperation", display.spaces.filter { $0 != space }),
+              let type = NSClassFromString("SLSBridgedManagedDisplaySetCurrentSpaceOperation"),
+              let initializer = method(on: type, destinationSelector, signature: "@@:@Q"),
+              let object = (type as AnyObject).perform(allocate)?.takeUnretainedValue(),
+              let activate = unsafeBitCast(initializer, to: InitDestination.self)(object, destinationSelector,
+                            display.display as NSString, space)?.takeRetainedValue() else { return nil }
+        let operations = [show, hide, activate]
+        let implementations = operations.compactMap { operation -> IMP? in
+            guard let type = object_getClass(operation) else { return nil }
+            return method(on: type, performSelector, signature: "v@:")
+        }
+        guard implementations.count == operations.count else { return nil }
+        return {
+            for (operation, implementation) in zip(operations, implementations) {
+                unsafeBitCast(implementation, to: Perform.self)(operation, performSelector)
+            }
+        }
+    }
+}
+
+private final class SpaceCrossfade {
+    private typealias Create = @convention(c) (CGSConnectionID, UnsafeRawPointer, UnsafeMutablePointer<Int32>) -> Int32
+    private typealias Invoke = @convention(c) (CGSConnectionID, Int32, Float) -> Int32
+    private typealias Release = @convention(c) (CGSConnectionID, Int32) -> Int32
+
+    private struct Spec {
+        var reserved: UInt32 = 0
+        var type: UInt32 = 1 // fade
+        var option: UInt32 = 0
+        var window: UInt32 = 0 // all windows
+        var background: UnsafeRawPointer? = nil
+    }
+
+    private let transition: Int32
+    private let invoke: Invoke
+    private let release: Release
+
+    init?() {
+        guard let create = skyLightFunction("SLSNewTransition", as: Create.self),
+              let invoke = skyLightFunction("SLSInvokeTransition", as: Invoke.self),
+              let release = skyLightFunction("SLSReleaseTransition", as: Release.self) else { return nil }
+        var spec = Spec()
+        var transition: Int32 = 0
+        guard create(cid, &spec, &transition) == 0, transition != 0 else { return nil }
+        self.transition = transition
+        self.invoke = invoke
+        self.release = release
+    }
+
+    func dissolve() -> Bool {
+        let duration: Float = 0.18
+        guard invoke(cid, transition, duration) == 0 else { return false }
+        DispatchQueue.main.asyncAfter(deadline: .now() + Double(duration)) { withExtendedLifetime(self) {} }
+        return true
+    }
+
+    deinit { _ = release(cid, transition) }
+}
+
+private final class AppSwitcher {
+    private let workspace = NSWorkspace.shared
+    private var observer: NSObjectProtocol?
+    private var tap: CFMachPort?
+    private var optionAlias = false
+    private var wantsApp = false
+    private var expires = 0.0
+    private var pendingSpace: UInt64?
+
+    func start() -> Bool {
+        let mask: CGEventMask = (1 << CGEventType.keyDown.rawValue) |
+            (1 << CGEventType.keyUp.rawValue) | (1 << CGEventType.flagsChanged.rawValue)
+        guard let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap,
+                     options: .defaultTap, eventsOfInterest: mask, callback: { proxy, type, event, context in
+                         guard let context else { return Unmanaged.passUnretained(event) }
+                         return Unmanaged<AppSwitcher>.fromOpaque(context).takeUnretainedValue()
+                             .keyboardEvent(proxy, type, event)
+                     }, userInfo: Unmanaged.passUnretained(self).toOpaque()),
+              let source = CFMachPortCreateRunLoopSource(nil, tap, 0) else { return false }
+        self.tap = tap
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        CGEvent.tapEnable(tap: tap, enable: true)
+        observer = workspace.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification,
+                      object: nil, queue: .main) { [weak self] notification in
+            if let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
+                self?.activated(app)
+            }
+        }
+        return true
+    }
+
+    private func keyboardEvent(_ proxy: CGEventTapProxy, _ type: CGEventType, _ event: CGEvent) -> Unmanaged<CGEvent> {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            optionAlias = false
+            wantsApp = false
+            expires = 0
+            if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
+            return Unmanaged.passUnretained(event)
+        }
+
+        let key = event.getIntegerValueField(.keyboardEventKeycode)
+        let flags = event.flags
+        let tab = type == .keyDown && key == kVK_Tab && flags.intersection([.maskControl, .maskSecondaryFn]).isEmpty
+        if tab && flags.contains(.maskAlternate) && !flags.contains(.maskCommand) && !optionAlias,
+           let commandDown = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_Command), keyDown: true) {
+            optionAlias = true
+            commandDown.type = .flagsChanged
+            commandDown.flags = flags.subtracting(.maskAlternate).union(.maskCommand)
+            commandDown.tapPostEvent(proxy)
+        }
+        if tab && (optionAlias || flags.contains(.maskCommand)) {
+            wantsApp = true
+            expires = 0
+        } else if type == .keyDown && key == kVK_Escape {
+            wantsApp = false
+            expires = 0
+        }
+
+        if optionAlias {
+            if type == .flagsChanged && !flags.contains(.maskAlternate) {
+                optionAlias = false
+                event.setIntegerValueField(.keyboardEventKeycode, value: Int64(kVK_Command))
+            } else {
+                event.flags = flags.subtracting(.maskAlternate).union(.maskCommand)
+            }
+        }
+        if wantsApp && type == .flagsChanged && !optionAlias && !event.flags.contains(.maskCommand) {
+            wantsApp = false
+            expires = ProcessInfo.processInfo.systemUptime + 0.75
+        }
+        return Unmanaged.passUnretained(event)
+    }
+
+    private func activated(_ app: NSRunningApplication) {
+        // Only a switcher selection should follow an app. In particular, ignore
+        // the applications activated by a swipe, the Dock or our own jump.
+        guard !wantsApp, ProcessInfo.processInfo.systemUptime <= expires,
+              pendingSpace == nil, app.activationPolicy == .regular else { return }
+        expires = 0
+        guard let (display, target) = AppWindowQuery.destination(for: app.processIdentifier),
+              let jump = AppSpaceJump.prepare(to: target, on: display) else { return }
+        pendingSpace = target
+        let fade = SpaceCrossfade()
+        jump()
+        finishJump(to: target, on: display.display, app: app, fade: fade,
+                   deadline: ProcessInfo.processInfo.systemUptime + 0.3)
+    }
+
+    private func finishJump(to target: UInt64, on display: String, app: NSRunningApplication,
+                            fade: SpaceCrossfade?, deadline: TimeInterval) {
+        if AppDisplaySpaces.read().contains(where: { $0.display == display && $0.current == target }) {
+            pendingSpace = nil
+            if !app.isTerminated && !app.isActive { app.activate() }
+            let crossfaded = fade?.dissolve() == true
+            log(crossfaded ? "crossfaded to the app's Space" : "switched to the app's Space (crossfade unavailable)")
+        } else if ProcessInfo.processInfo.systemUptime < deadline {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.01) {
+                self.finishJump(to: target, on: display, app: app, fade: fade, deadline: deadline)
+            }
+        } else {
+            pendingSpace = nil
+            log("the app's Space did not become active")
+        }
+    }
+}
+
 // MARK: - CLI modes
 
 let args = CommandLine.arguments
@@ -620,8 +891,28 @@ if args.count > 1 {
     case "version", "--version":
         print("noswoosh \(noswooshVersion)")
         exit(0)
+    case "follow-apps":
+        guard macOSMajor >= 27 else {
+            log("app-switcher crossfades require macOS 27 or later")
+            exit(1)
+        }
+        guard CFPreferencesCopyValue("AppleSpacesSwitchOnActivate" as CFString, kCFPreferencesAnyApplication,
+                    kCFPreferencesCurrentUser, kCFPreferencesAnyHost) as? Bool == false else {
+            log("turn off ‘When switching to an application, switch to a Space with open windows for the application’ in System Settings > Desktop & Dock")
+            exit(1)
+        }
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        let switcher = AppSwitcher()
+        guard switcher.start() else {
+            log("could not watch the app-switcher keys; grant Accessibility permission and try again")
+            exit(1)
+        }
+        log("app-switcher crossfades ready (Command+Tab or Option+Tab)")
+        withExtendedLifetime(switcher) { app.run() }
+        exit(0)
     default:
-        FileHandle.standardError.write("usage: noswoosh [left | right | list | setup | teardown | version]\n".data(using: .utf8)!)
+        FileHandle.standardError.write("usage: noswoosh [left | right | list | setup | teardown | follow-apps | version]\n".data(using: .utf8)!)
         exit(1)
     }
 }

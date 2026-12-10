@@ -1,20 +1,21 @@
 #!/bin/bash
 # Assembles noswoosh.app around the noswoosh binary. Builds the binary first
-# unless --binary is given. Signing is opt-in: without an identity the bundle
-# keeps swiftc's ad-hoc signature.
+# unless --binary is given. Without a Developer ID, sign the bundle ad hoc.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 BINARY=""
 OUT_DIR="build"
 IDENTITY="${NOSWOOSH_SIGN_IDENTITY:-}"
+BUNDLE_ID="ax.max.noswoosh"
 
 while [ $# -gt 0 ]; do
     case "$1" in
         --binary) BINARY="$2"; shift 2 ;;
         --out) OUT_DIR="$2"; shift 2 ;;
         --sign) IDENTITY="$2"; shift 2 ;;
-        *) echo "usage: make-app-bundle.sh [--binary <path>] [--out <dir>] [--sign <identity>]" >&2; exit 1 ;;
+        --bundle-id) BUNDLE_ID="$2"; shift 2 ;;
+        *) echo "usage: make-app-bundle.sh [--binary <path>] [--out <dir>] [--sign <identity>] [--bundle-id <identifier>]" >&2; exit 1 ;;
     esac
 done
 
@@ -39,7 +40,9 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BINARY" "$APP/Contents/MacOS/noswoosh"
 chmod +x "$APP/Contents/MacOS/noswoosh"
+cp LICENSE THIRD_PARTY_NOTICES.md "$APP/Contents/Resources/"
 sed "s/@VERSION@/$VERSION/g" scripts/Info.plist.in > "$APP/Contents/Info.plist"
+plutil -replace CFBundleIdentifier -string "$BUNDLE_ID" "$APP/Contents/Info.plist"
 plutil -lint "$APP/Contents/Info.plist" >/dev/null
 
 if [ -f assets/icon-rounded.png ]; then
@@ -61,7 +64,8 @@ if [ -n "$IDENTITY" ]; then
     codesign --force --options runtime --timestamp --sign "$IDENTITY" "$APP"
     codesign --verify --strict --verbose=2 "$APP"
 else
-    echo "==> No signing identity (set NOSWOOSH_SIGN_IDENTITY or pass --sign); bundle is ad-hoc signed"
+    echo "==> Ad-hoc signing $APP"
+    codesign --force --sign - "$APP"
 fi
 
 echo "$APP"
