@@ -706,6 +706,8 @@ private struct AppSpaceJump {
 }
 
 private final class SpaceCrossfade {
+    static let durationMilliseconds = 90
+
     private typealias Create = @convention(c) (CGSConnectionID, UnsafeRawPointer, UnsafeMutablePointer<Int32>) -> Int32
     private typealias Invoke = @convention(c) (CGSConnectionID, Int32, Float) -> Int32
     private typealias Release = @convention(c) (CGSConnectionID, Int32) -> Int32
@@ -735,7 +737,7 @@ private final class SpaceCrossfade {
     }
 
     func dissolve() -> Bool {
-        let duration: Float = 0.18
+        let duration = Float(Self.durationMilliseconds) / 1_000
         guard invoke(cid, transition, duration) == 0 else { return false }
         DispatchQueue.main.asyncAfter(deadline: .now() + Double(duration)) { withExtendedLifetime(self) {} }
         return true
@@ -908,7 +910,7 @@ if args.count > 1 {
             log("could not watch the app-switcher keys; grant Accessibility permission and try again")
             exit(1)
         }
-        log("app-switcher crossfades ready (Command+Tab or Option+Tab)")
+        log("app-switcher crossfades ready (\(SpaceCrossfade.durationMilliseconds) ms, Command+Tab or Option+Tab)")
         withExtendedLifetime(switcher) { app.run() }
         exit(0)
     default:
